@@ -2,7 +2,7 @@
 
 Internal **digital microphone** support for the **HP EliteBook 840 G6** (and possibly other Whiskey Lake / Comet Lake laptops with an Intel cAVS 1.8 audio DSP) on a Hackintosh running **macOS Tahoe**.
 
-![macOS desktop](Images/Screenshot%202026-11-26%20at%2012.04.36.png)
+![macOS desktop](images/Screenshot%202026-11-26%20at%2012.04.36.png)
 
 This is a fork of [TGLDmicEx](https://github.com/qqaoshi888/TGLDmicEx) (itself a fork of [labrouss/TGLDmic](https://github.com/labrouss/TGLDmic)), with fixes made while getting the mic working on an 840 G6. Everything below was tested on that one machine. It is unofficial and use is at your own risk, because it is a kernel extension that boots firmware on your audio DSP.
 
@@ -150,4 +150,5 @@ Delete the kext from `EFI/OC/Kexts/`, remove its `config.plist` entry and the `-
 - **JK**: 840 G6 modifications (mic detection by selector, `GPROCEN` DSP enable, persistent DMA buffers) and this packaging
 
 Source is under the BSD 3-Clause license in `LICENSE`, unchanged from upstream. Upstream's own documentation is kept in `docs/` and `UPSTREAM-README.md`; those files still use the original TGLDmic names.
+
 # TGLDmicJK
