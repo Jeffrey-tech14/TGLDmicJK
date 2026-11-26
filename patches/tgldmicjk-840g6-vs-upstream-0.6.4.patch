@@ -1,0 +1,353 @@
+diff --git a/kext/Makefile b/kext/Makefile
+index 87a0e7b..73a861b 100644
+--- a/kext/Makefile
++++ b/kext/Makefile
+@@ -1,4 +1,4 @@
+-# Build TGLDmic.kext on macOS (Xcode CLT). make SDK=/path/to/MacKernelSDK
++# Build TGLDmicJK.kext (TGLDmic fork) on macOS (Xcode CLT). make SDK=/path/to/MacKernelSDK
+ SDK     ?= $(CURDIR)/../MacKernelSDK
+ # Intel production-signed SOF firmwares (the CSE rejects community-signed builds: ROM error 44)
+ FW_TGL   = ../firmware/intel/sof-tgl.ri
+@@ -6,12 +6,12 @@ FW_CML   = ../firmware/intel/sof-cml.ri
+ LILU     = ../Lilu.kext/Contents/Resources
+ OBJS     = build/TGLDmic.o build/DspBoot.o build/Capture.o build/Inject.o build/TGLDmicLilu.o \
+            build/plugin_start.o build/Firmware.o build/kmod_info.o
+-OUT      = build/TGLDmic.kext
++OUT      = build/TGLDmicJK.kext
+ ARCH     = -arch x86_64 -mmacosx-version-min=10.15
+ CXXFLAGS = $(ARCH) -std=gnu++17 -O2 -Wall -Wno-unused-private-field -Wno-unused-parameter \
+            -nostdinc -isystem $(SDK)/Headers -mkernel -fapple-kext -fno-rtti -fno-exceptions \
+            -fno-builtin -fno-common -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -ITGLDmic \
+-           -I$(LILU) -DPRODUCT_NAME=TGLDmic -DMODULE_VERSION=0.6.4 -DLILU_CUSTOM_IOKIT_INIT=1 -DLILU_CUSTOM_KMOD_INIT=1 \
++           -I$(LILU) -DPRODUCT_NAME=TGLDmic -DMODULE_VERSION=0.6.5 -DLILU_CUSTOM_IOKIT_INIT=1 -DLILU_CUSTOM_KMOD_INIT=1 \
+            -Wno-deprecated-declarations
+ CFLAGS   = $(ARCH) -std=gnu11 -O2 -nostdinc -isystem $(SDK)/Headers -mkernel -fno-builtin -fno-common -DKERNEL
+ CCKEXT   = $(shell clang -print-resource-dir)/lib/darwin/libclang_rt.cc_kext.a
+@@ -37,11 +37,11 @@ build/plugin_start.o: $(LILU)/Library/plugin_start.cpp
+ 
+ $(OUT): $(OBJS) TGLDmic/Info.plist
+ 	rm -rf $(OUT) && mkdir -p $(OUT)/Contents/MacOS
+-	clang++ $(LDFLAGS) $(OBJS) -o $(OUT)/Contents/MacOS/TGLDmic
++	clang++ $(LDFLAGS) $(OBJS) -o $(OUT)/Contents/MacOS/TGLDmicJK
+ 	cp TGLDmic/Info.plist $(OUT)/Contents/Info.plist
+ 	codesign -f -s - $(OUT) || true
+-	cd build && ditto -c -k --keepParent TGLDmic.kext TGLDmic.kext.zip
+-	@echo "built $(OUT)"; nm -gU $(OUT)/Contents/MacOS/TGLDmic | grep -E 'kmod_info|_start' || true
++	cd build && ditto -c -k --keepParent TGLDmicJK.kext TGLDmicJK.kext.zip
++	@echo "built $(OUT)"; nm -gU $(OUT)/Contents/MacOS/TGLDmicJK | grep -E 'kmod_info|_start' || true
+ 
+ clean:
+ 	rm -rf build
+diff --git a/kext/TGLDmic/DspBoot.cpp b/kext/TGLDmic/DspBoot.cpp
+index 8df0b0f..a434650 100644
+--- a/kext/TGLDmic/DspBoot.cpp
++++ b/kext/TGLDmic/DspBoot.cpp
+@@ -192,6 +192,17 @@ void TGLDmic::releaseLoaderStream(uint32_t idx) {
+     w32(ppOffset + HDA::PP_PPCTL, r32(ppOffset + HDA::PP_PPCTL) & ~(1u << idx));
+ }
+ 
++// Take the DMA memory while it is still easy to find (soon after boot) and keep it for the next
++// DSP boots, which happen on every mic start. Safe to call repeatedly.
++bool TGLDmic::reserveDma() {
++    size_t need = (platformFamily == kPlatformCometLake) ? kSofCmlRiSize : kSofTglRiSize;
++    if (!clBuf.mem && !clBuf.alloc(pci, need)) return false;
++    if (!bdlBuf.mem && !bdlBuf.alloc(pci, 4096)) return false;
++    if (!ensureCaptureBuffers()) return false;
++    LOG("dma: reserved firmware %zu B, BDL and capture buffers (kept between DSP boots)", clBuf.size);
++    return true;
++}
++
+ uint32_t TGLDmic::targetCoreMask() const {
+     int maskArg = -1;
+     if (PE_parse_boot_argn("tgldmiccoremask", &maskArg, sizeof(maskArg)) && maskArg >= 1)
+@@ -203,7 +214,17 @@ uint32_t TGLDmic::targetCoreMask() const {
+ 
+ bool TGLDmic::corePowerUp() {
+     uint32_t mask = targetCoreMask();
++    // hda_dsp_core_reset_enter(): put the cores in reset (CRST) first, clear any stall left by the BIOS/OS
++    uint32_t pre = d32(DSP::ADSPCS);
++    dw32(DSP::ADSPCS, (pre | CRST(mask)) & ~CSTALL(mask));
++    uint32_t rst = 0;
++    pollDsp(DSP::ADSPCS, CRST(mask), CRST(mask), 50000, &rst);
++    LOG("boot: reset-enter: ADSPCS 0x%08x -> wrote 0x%08x -> reads 0x%08x", pre, (pre | CRST(mask)) & ~CSTALL(mask), rst);
+     dw32(DSP::ADSPCS, d32(DSP::ADSPCS) | SPA(mask));
++    {
++        uint32_t r0 = d32(DSP::ADSPCS); IODelay(1000); uint32_t r1 = d32(DSP::ADSPCS); IODelay(20000);
++        LOG("boot: SPA(0x%x) written: readback now 0x%08x, +1 ms 0x%08x, +21 ms 0x%08x", mask, r0, r1, d32(DSP::ADSPCS));
++    }
+     uint32_t v = 0;
+     if (!pollDsp(DSP::ADSPCS, CPA(mask), CPA(mask), 50000, &v)) {
+         // If multi-core power up timed out on CPA, check if core 0 powered up
+@@ -261,6 +282,14 @@ bool TGLDmic::bootDsp() {
+     uint32_t adspcs = d32(DSP::ADSPCS);
+     LOG("boot: ADSPCS 0x%08x PPCTL 0x%08x before boot", adspcs, r32(ppOffset + HDA::PP_PPCTL));
+     if (adspcs == 0xFFFFFFFF) { fail("ADSPCS unreadable", adspcs); return false; }
++    // Diagnostics for a DSP that does not answer: where BAR4 really is and what the first DSP registers hold.
++    LOG("boot: PCI BAR0 %08x:%08x BAR4 %08x:%08x CMD 0x%04x class 0x%06x", pci->configRead32(0x14), pci->configRead32(0x10),
++        pci->configRead32(0x24), pci->configRead32(0x20), pci->configRead16(kIOPCIConfigCommand),
++        pci->configRead32(0x08) >> 8);
++    LOG("boot: BAR4 map phys 0x%llx len 0x%llx", (unsigned long long)bar4->getPhysicalAddress(),
++        (unsigned long long)bar4->getLength());
++    LOG("boot: DSP regs @0x00 %08x %08x %08x %08x  @0x10 %08x %08x %08x %08x", d32(0x00), d32(0x04), d32(0x08), d32(0x0C),
++        d32(0x10), d32(0x14), d32(0x18), d32(0x1C));
+     if (adspcs & CPA(CORE0)) { LOG("boot: core0 already powered - resetting first"); corePowerDown(); }
+ 
+     // Select firmware according to detected platform family or user boot-arg override
+@@ -304,7 +333,13 @@ bool TGLDmic::bootDsp() {
+         fail("no spare output stream (all in use by the HDA driver)", idx); return false;
+     }
+ 
+-    if (!clBuf.alloc(pci, fwBytes) || !bdlBuf.alloc(pci, 4096)) { fail("DMA alloc (<4GB contiguous)", 0); return false; }
++    // The DMA buffers are kept between boots (reserveDma() takes them early): after hours of uptime
++    // macOS can no longer find 544 KB of physically contiguous memory below 4 GB, so a fresh
++    // allocation on every mic start fails with "DMA alloc" and the DSP never boots again.
++    if ((!clBuf.mem || clBuf.size < fwBytes) && !(clBuf.release(), clBuf.alloc(pci, fwBytes))) {
++        fail("DMA alloc (<4GB contiguous)", 0); return false;
++    }
++    if (!bdlBuf.mem && !bdlBuf.alloc(pci, 4096)) { fail("DMA alloc (<4GB contiguous)", 1); return false; }
+     memcpy(clBuf.virt, fwData + skip, fwBytes);
+     {
+         IOMapper *m = IOMapper::copyMapperForDevice(pci);
+@@ -332,6 +367,11 @@ bool TGLDmic::bootDsp() {
+     gating(false);
+     bool ok = false;
+     uint32_t v = 0;
++    // Linux SOF enables the processing-pipe capability (PPCTL.GPROCEN) before it powers the DSP.
++    uint32_t ppctl0 = r32(ppOffset + HDA::PP_PPCTL);
++    bool setGproc = !(ppctl0 & HDA::PPCTL_GPROCEN);
++    if (setGproc) w32(ppOffset + HDA::PP_PPCTL, ppctl0 | HDA::PPCTL_GPROCEN);
++    LOG("boot: PPCTL 0x%08x -> 0x%08x (GPROCEN %s)", ppctl0, r32(ppOffset + HDA::PP_PPCTL), setGproc ? "set for the boot" : "already set");
+     do {
+         if (!prepareLoaderStream(idx, tag, fwBytes)) break;
+         // cl_dsp_init step 1..4
+@@ -395,7 +435,7 @@ bool TGLDmic::bootDsp() {
+     } while (false);
+ 
+     releaseLoaderStream(idx);
+-    clBuf.release(); bdlBuf.release();
++    // clBuf/bdlBuf stay allocated for the next boot; they are freed in gatedShutdown().
+     if (ok) {
+         snprintf(bootResult, sizeof(bootResult), "OK FW_READY");
+         bootState = 1;
+@@ -409,6 +449,7 @@ bool TGLDmic::bootDsp() {
+     if (!stayUp) gating(true);
+     if (forcedBme && !stayUp) pci->setBusMasterEnable(false);
+     if ((d0i3 & D0I3C_I3) && !stayUp) w8(VS_D0I3C, d0i3);
++    if (setGproc && !stayUp) w32(ppOffset + HDA::PP_PPCTL, r32(ppOffset + HDA::PP_PPCTL) & ~HDA::PPCTL_GPROCEN);
+     LOG("boot: PPCTL 0x%08x after boot, AppleHDA streams untouched", r32(ppOffset + HDA::PP_PPCTL));
+     return ok;
+ }
+diff --git a/kext/TGLDmic/Info.plist b/kext/TGLDmic/Info.plist
+index 17663c8..285fb46 100644
+--- a/kext/TGLDmic/Info.plist
++++ b/kext/TGLDmic/Info.plist
+@@ -5,25 +5,25 @@
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>English</string>
+ 	<key>CFBundleExecutable</key>
+-	<string>TGLDmic</string>
++	<string>TGLDmicJK</string>
+ 	<key>CFBundleIdentifier</key>
+-	<string>com.labrouss.TGLDmic</string>
++	<string>com.jk.TGLDmicJK</string>
+ 	<key>CFBundleInfoDictionaryVersion</key>
+ 	<string>6.0</string>
+ 	<key>CFBundleName</key>
+-	<string>TGLDmic</string>
++	<string>TGLDmicJK</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>0.6.4</string>
++	<string>0.6.5</string>
+ 	<key>CFBundleVersion</key>
+-	<string>0.6.4</string>
++	<string>0.6.5</string>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
+ 		<key>TGLDmicEarly</key>
+ 		<dict>
+ 			<key>CFBundleIdentifier</key>
+-			<string>com.labrouss.TGLDmic</string>
++			<string>com.jk.TGLDmicJK</string>
+ 			<key>IOClass</key>
+ 			<string>TGLDmic</string>
+ 			<key>IOMatchCategory</key>
+@@ -36,7 +36,7 @@
+ 		<key>TGLDmic</key>
+ 		<dict>
+ 			<key>CFBundleIdentifier</key>
+-			<string>com.labrouss.TGLDmic</string>
++			<string>com.jk.TGLDmicJK</string>
+ 			<key>IOClass</key>
+ 			<string>TGLDmic</string>
+ 			<key>IOMatchCategory</key>
+diff --git a/kext/TGLDmic/Inject.cpp b/kext/TGLDmic/Inject.cpp
+index 0de01be..8cd055d 100644
+--- a/kext/TGLDmic/Inject.cpp
++++ b/kext/TGLDmic/Inject.cpp
+@@ -20,7 +20,10 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/audio/IOAudioTypes.h>
+ #include <kern/clock.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
+ #include <string.h>
+ 
+ #define LOG(fmt, ...) logLine(fmt, ##__VA_ARGS__)
+@@ -162,6 +165,28 @@ void TGLDmic::injectorStop(const char *why) {
+     publish();
+ }
+ 
++// Some AppleALC layouts name the internal microphone's engine "DevShortNameIn" instead of
++// "DevShortNameIMic" (seen with alcid=18 on an HP EliteBook 840 G6). The engine's input selector
++// control still lists exactly one selection, "InternalMic", which is an equally strict identity: an
++// engine that also offers a headset mic lists more than one selection and is rejected.
++static bool engineOffersOnlyInternalMic(IOService *engine) {
++    bool found = false;
++    OSIterator *kids = engine->getChildIterator(gIOServicePlane);
++    if (!kids) return false;
++    while (OSObject *o = kids->getNextObject()) {
++        IORegistryEntry *c = OSDynamicCast(IORegistryEntry, o);
++        if (!c) continue;
++        OSArray *sel = OSDynamicCast(OSArray, c->getProperty("IOAudioSelectorControlAvailableSelections"));
++        if (!sel || sel->getCount() != 1) continue;
++        OSDictionary *d = OSDynamicCast(OSDictionary, sel->getObject(0));
++        if (!d) continue;
++        OSString *key = OSDynamicCast(OSString, d->getObject("IOAudioSelectorControlSelectionDescriptionKey"));
++        if (key && key->isEqualTo("InternalMic")) { found = true; break; }
++    }
++    kids->release();
++    return found;
++}
++
+ bool TGLDmic::findImicTag() {
+     OSDictionary *match = IOService::serviceMatching("AppleHDAEngineInput");
+     if (!match) return false;
+@@ -174,13 +199,14 @@ bool TGLDmic::findImicTag() {
+         if (!svc) continue;
+         IORegistryEntry *e = svc;
+         bool ours = false;
+-        for (int depth = 0; e && depth < 8; depth++) {
++        for (int depth = 0; e && depth < 16; depth++) {
+             if (e == static_cast<IORegistryEntry *>(pci)) { ours = true; break; }
+             e = e->getParentEntry(gIOServicePlane);
+         }
+         if (!ours) continue;
+         OSString *desc = OSDynamicCast(OSString, svc->getProperty("IOAudioEngineDescription"));
+-        if (!desc || !desc->isEqualTo("DevShortNameIMic")) continue;
++        bool imicByName = desc && desc->isEqualTo("DevShortNameIMic");
++        if (!imicByName && !engineOffersOnlyInternalMic(svc)) continue;
+         OSString *uid = OSDynamicCast(OSString, svc->getProperty("IOAudioEngineGlobalUniqueID"));
+         const char *s = uid ? uid->getCStringNoCopy() : nullptr;
+         const char *colon = nullptr;
+diff --git a/kext/TGLDmic/TGLDmic.cpp b/kext/TGLDmic/TGLDmic.cpp
+index b889440..b526137 100644
+--- a/kext/TGLDmic/TGLDmic.cpp
++++ b/kext/TGLDmic/TGLDmic.cpp
+@@ -41,6 +41,7 @@ static IOPMPowerState gPowerStates[2] = {
+ // and the DSP loses everything. Never joins the PCI device directly.
+ void TGLDmic::joinPowerParent() {
+     if (pmJoined || !serviceMode) return;
++    if (pmRetryTick++ % 20) return;   // search about every 2 s even when the fast (100 ms) timer drives us
+     IOService *parent = nullptr;
+     if (OSIterator *it = pci->getChildIterator(gIOServicePlane)) {
+         while (OSObject *o = it->getNextObject()) {
+@@ -52,7 +53,9 @@ void TGLDmic::joinPowerParent() {
+         it->release();
+     }
+     if (!parent) {                                    // retry from the timer (every 2 s), give up after 60 s
+-        if (++pmSearchTicks == 30) { LOG("PM: no HDA driver on this controller - no power hold (unsupported setup)"); pmSearchTicks = 1000; }
++        // A root-patched AppleHDA loaded from /System/Library/Extensions can attach minutes after boot
++        // (~190 s on an HP EliteBook 840 G6), so keep looking; the caller stops after 1000 searches.
++        if (++pmSearchTicks == 30) LOG("PM: no HDA driver on this controller yet - still looking");
+         return;
+     }
+     // Only AppleHDA idles the controller into reset while it stays the PCI device's driver; that is
+@@ -246,7 +249,7 @@ bool TGLDmic::start(IOService *provider) {
+             LOG("inject: Lilu hook not installed yet - injection will wait for it");
+     }
+ 
+-    LOG("TGLDmic v%s on %s (Darwin %d.%d), dsp-reads=%s, dsp-boot=%s%s",
++    LOG("TGLDmicJK (TGLDmic fork) v%s on %s (Darwin %d.%d), dsp-reads=%s, dsp-boot=%s%s",
+         kTGLDmicVersionString, provider->getName(), version_major, version_minor, readDsp ? "on" : "off",
+         bootRequested ? "ON" : "off", keepRunning ? " (keep running)" : "");
+     if (bootRequested) LOG("DSP boot%s scheduled %u s after the controller is ready%s", captureRequested ? " + capture" : "",
+@@ -424,6 +427,9 @@ void TGLDmic::timerFired(OSObject *owner, IOTimerEventSource *sender) {
+     if (self->serviceMode && !self->pmJoined && self->pmSearchTicks < 1000) self->joinPowerParent();
+     if (self->tryInit() && self->memoryDecoded() && self->inD0())
+         self->snapshot(false);
++    // Grab the DMA memory early and keep it (retry about every 5 s until it works)
++    if (self->injectorEnabled && self->ready && !self->dmaReserved && self->samples % 50 == 0 && self->memoryDecoded())
++        self->dmaReserved = self->reserveDma();
+     if (self->injectorEnabled) self->injectorWatch();
+     // Phase 2: one boot attempt ~20 s after the controller became usable (AppleHDA settled)
+     if (self->bootRequested && self->ready && self->bootState == 0 && self->samples * (kPollMs / 1000) >= self->bootDelaySec) {
+@@ -457,6 +463,7 @@ IOReturn TGLDmic::gatedShutdown(OSObject *o, void *, void *, void *, void *) {
+     if (self->bootState == 1 && self->keepRunning) self->corePowerDown();
+     self->gating(true);
+     self->releaseCaptureBuffers();
++    self->clBuf.release(); self->bdlBuf.release();
+     return kIOReturnSuccess;
+ }
+ 
+diff --git a/kext/TGLDmic/TGLDmic.hpp b/kext/TGLDmic/TGLDmic.hpp
+index 2724ba3..f4a7845 100644
+--- a/kext/TGLDmic/TGLDmic.hpp
++++ b/kext/TGLDmic/TGLDmic.hpp
+@@ -120,6 +120,8 @@ private:
+     bool coreRun();
+     void corePowerDown();
+     bool bootDsp();
++    bool reserveDma();
++    bool dmaReserved {false};
+ 
+     // ---- Phase 3: DMIC capture test (only with -tgldmiccap, implies boot) ----
+     bool captureRequested {false};
+@@ -211,6 +213,7 @@ private:
+     bool pmJoined {false};
+     IOService *pmParent {nullptr};    // the HDA driver (AppleHDAController / HDA-Universal / VoodooHDA), else the PCI device
+     uint32_t pmSearchTicks {0};
++    uint32_t pmRetryTick {0};         // throttles the HDA-driver search (the fast timer fires every 100 ms)
+     bool resetLogged {false};
+     void joinPowerParent();
+     unsigned long pmState {0};
+diff --git a/kext/TGLDmic/TGLDmicShared.h b/kext/TGLDmic/TGLDmicShared.h
+index 5b0cd09..2753765 100644
+--- a/kext/TGLDmic/TGLDmicShared.h
++++ b/kext/TGLDmic/TGLDmicShared.h
+@@ -1,5 +1,5 @@
+ // Version string shared by the kext and the build tooling.
+ #pragma once
+ 
+-#define kTGLDmicVersionString "0.6.4"   // kept in sync with Info.plist by tools/set-version.sh
++#define kTGLDmicVersionString "0.6.5"   // kept in sync with Info.plist by tools/set-version.sh
+ // DSP ring format: S32_LE, 4 interleaved channels, 48 kHz. ch0/ch1 = mic pair A, ch2 == ch3 = mic B.
+diff --git a/kext/TGLDmic/kmod_info.c b/kext/TGLDmic/kmod_info.c
+index 1902916..78a0922 100644
+--- a/kext/TGLDmic/kmod_info.c
++++ b/kext/TGLDmic/kmod_info.c
+@@ -8,7 +8,7 @@ extern kern_return_t _stop(kmod_info_t *ki, void *data);
+ extern kern_return_t TGLDmic_kern_start(kmod_info_t *ki, void *data);
+ extern kern_return_t TGLDmic_kern_stop(kmod_info_t *ki, void *data);
+ 
+-__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(com.labrouss.TGLDmic, "0.6.4", _start, _stop)
++__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(com.jk.TGLDmicJK, "0.6.5", _start, _stop)
+ __private_extern__ kmod_start_func_t *_realmain = TGLDmic_kern_start;
+ __private_extern__ kmod_stop_func_t *_antimain = TGLDmic_kern_stop;
+ __private_extern__ int _kext_apple_cc = __APPLE_CC__;
+diff --git a/tools/set-version.sh b/tools/set-version.sh
+index 212bb62..604f660 100644
+--- a/tools/set-version.sh
++++ b/tools/set-version.sh
+@@ -11,7 +11,7 @@ d = plistlib.load(open(p, 'rb')); d['CFBundleShortVersionString'] = d['CFBundleV
+ plistlib.dump(d, open(p, 'wb'), sort_keys=False)
+ PY
+ done
+-sed -i.bak -E "s/(KMOD_EXPLICIT_DECL\(com\.labrouss\.TGLDmic, \")[^\"]+/\1$V/" kext/TGLDmic/kmod_info.c
++sed -i.bak -E "s/(KMOD_EXPLICIT_DECL\(com\.jk\.TGLDmicJK, \")[^\"]+/\1$V/" kext/TGLDmic/kmod_info.c
+ sed -i.bak -E "s/(#define kTGLDmicVersionString +\")[^\"]+/\1$V/" kext/TGLDmic/TGLDmicShared.h
+ sed -i.bak -E "s/^# TGLDmic [0-9.]+/# TGLDmic $V/" docs/INSTALL.md
+ rm -f kext/TGLDmic/*.bak docs/*.bak
