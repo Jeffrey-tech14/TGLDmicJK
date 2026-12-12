@@ -165,14 +165,19 @@ void TGLDmic::injectorStop(const char *why) {
     publish();
 }
 
-// Some AppleALC layouts name the internal microphone's engine "DevShortNameIn" instead of
-// "DevShortNameIMic" (seen with alcid=18 on an HP EliteBook 840 G6). The engine's input selector
-// control still lists exactly one selection, "InternalMic", which is an equally strict identity: an
-// engine that also offers a headset mic lists more than one selection and is rejected.
-static bool engineOffersOnlyInternalMic(IOService *engine) {
-    bool found = false;
+// How sure are we that an input engine is the internal microphone? The engine name is not reliable
+// (AppleALC layouts such as alcid=18 name it "DevShortNameIn", and SimpleHDA translates it to the
+// UI language, e.g. "Built-in Input"), and SimpleHDA also translates the selector text. So:
+//   2 = strong: the input selector lists exactly one selection and it is "InternalMic" (AppleHDA's own
+//       key) or carries the 'imic' port subtype value;
+//   1 = weak: the selector lists exactly one selection whose text is unknown (translated). An engine
+//       that also offers a headset mic lists more than one selection and is never accepted;
+//   0 = no single-selection input selector.
+// info (optional) receives a short description of the selection for the log.
+static int engineInternalMicEvidence(IOService *engine, char *info, size_t infoLen) {
+    int best = 0;
     OSIterator *kids = engine->getChildIterator(gIOServicePlane);
-    if (!kids) return false;
+    if (!kids) return 0;
     while (OSObject *o = kids->getNextObject()) {
         IORegistryEntry *c = OSDynamicCast(IORegistryEntry, o);
         if (!c) continue;
@@ -181,10 +186,18 @@ static bool engineOffersOnlyInternalMic(IOService *engine) {
         OSDictionary *d = OSDynamicCast(OSDictionary, sel->getObject(0));
         if (!d) continue;
         OSString *key = OSDynamicCast(OSString, d->getObject("IOAudioSelectorControlSelectionDescriptionKey"));
-        if (key && key->isEqualTo("InternalMic")) { found = true; break; }
+        OSNumber *val = OSDynamicCast(OSNumber, d->getObject("IOAudioSelectorControlSelectionValue"));
+        if (info && infoLen)
+            snprintf(info, infoLen, "selection '%s' value 0x%x", key ? key->getCStringNoCopy() : "?",
+                     val ? val->unsigned32BitValue() : 0);
+        if ((key && key->isEqualTo("InternalMic")) || (val && val->unsigned32BitValue() == 0x696D6963u)) {
+            best = 2;
+            break;
+        }
+        best = 1;
     }
     kids->release();
-    return found;
+    return best;
 }
 
 bool TGLDmic::findImicTag() {
@@ -193,39 +206,57 @@ bool TGLDmic::findImicTag() {
     OSIterator *it = IOService::getMatchingServices(match);
     match->release();
     if (!it) return false;
-    bool found = false;
+    IOService *strong = nullptr, *weak = nullptr;
+    uint32_t weakCount = 0, ours = 0;
     while (OSObject *o = it->getNextObject()) {
         IOService *svc = OSDynamicCast(IOService, o);
         if (!svc) continue;
         IORegistryEntry *e = svc;
-        bool ours = false;
+        bool mine = false;
         for (int depth = 0; e && depth < 16; depth++) {
-            if (e == static_cast<IORegistryEntry *>(pci)) { ours = true; break; }
+            if (e == static_cast<IORegistryEntry *>(pci)) { mine = true; break; }
             e = e->getParentEntry(gIOServicePlane);
         }
-        if (!ours) continue;
+        if (!mine) continue;
+        ours++;
         OSString *desc = OSDynamicCast(OSString, svc->getProperty("IOAudioEngineDescription"));
-        bool imicByName = desc && desc->isEqualTo("DevShortNameIMic");
-        if (!imicByName && !engineOffersOnlyInternalMic(svc)) continue;
-        OSString *uid = OSDynamicCast(OSString, svc->getProperty("IOAudioEngineGlobalUniqueID"));
+        char info[96] = {};
+        int ev = (desc && desc->isEqualTo("DevShortNameIMic")) ? 2 : engineInternalMicEvidence(svc, info, sizeof(info));
+        if (imicDumps < 3) {
+            OSString *u = OSDynamicCast(OSString, svc->getProperty("IOAudioEngineGlobalUniqueID"));
+            LOG("inject: input engine %s desc '%s' %s -> evidence %d", u ? u->getCStringNoCopy() : "?",
+                desc ? desc->getCStringNoCopy() : "?", info[0] ? info : "no single selection", ev);
+        }
+        if (ev == 2 && !strong) strong = svc;
+        else if (ev == 1) { weakCount++; if (!weak) weak = svc; }
+    }
+    // A strong match wins. Otherwise accept the one engine with a single-selection input selector
+    // (SimpleHDA translated the selector text); with several such engines it is ambiguous, so refuse.
+    IOService *pick = strong ? strong : (weakCount == 1 ? weak : nullptr);
+    bool found = false;
+    if (pick) {
+        OSString *uid = OSDynamicCast(OSString, pick->getProperty("IOAudioEngineGlobalUniqueID"));
         const char *s = uid ? uid->getCStringNoCopy() : nullptr;
         const char *colon = nullptr;
         for (const char *p = s; p && *p; p++)
             if (*p == ':') colon = p;
-        if (!colon) continue;
         uint32_t tag = 0;
-        for (const char *p = colon + 1; *p >= '0' && *p <= '9'; p++)
-            tag = tag * 10 + (uint32_t)(*p - '0');
-        if (!tag || tag > 15) continue;
-        if (OSNumber *off = OSDynamicCast(OSNumber, svc->getProperty("IOAudioEngineInputSampleOffset")))
-            if (off->unsigned32BitValue() > 0) imicSafetyFrames = off->unsigned32BitValue();
-        imicTag = tag;
-        if (svc != imicEngine || imicStreamCount == 0) cacheImicStreams(svc);
-        LOG("inject: internal-mic engine %s -> HDA stream tag %u, safety offset %u frames, %u IOAudioStream(s)",
-            s, tag, imicSafetyFrames, imicStreamCount);
-        found = true;
-        break;
+        if (colon)
+            for (const char *p = colon + 1; *p >= '0' && *p <= '9'; p++)
+                tag = tag * 10 + (uint32_t)(*p - '0');
+        if (tag && tag <= 15) {
+            if (OSNumber *off = OSDynamicCast(OSNumber, pick->getProperty("IOAudioEngineInputSampleOffset")))
+                if (off->unsigned32BitValue() > 0) imicSafetyFrames = off->unsigned32BitValue();
+            imicTag = tag;
+            if (pick != imicEngine || imicStreamCount == 0) cacheImicStreams(pick);
+            LOG("inject: internal-mic engine %s -> HDA stream tag %u, safety offset %u frames, %u IOAudioStream(s)%s",
+                s, tag, imicSafetyFrames, imicStreamCount, strong ? "" : " (inferred: selector text is translated)");
+            found = true;
+        }
+    } else if (ours && imicDumps < 3) {
+        LOG("inject: %u input engine(s) on this controller, none identified as the internal microphone", ours);
     }
+    if (ours) imicDumps = found ? 3 : imicDumps + 1;   // log what was seen a few times, not forever
     it->release();
     return found;
 }

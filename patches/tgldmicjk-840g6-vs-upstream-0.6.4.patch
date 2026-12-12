@@ -1,5 +1,5 @@
 diff --git a/kext/Makefile b/kext/Makefile
-index 87a0e7b..73a861b 100644
+index 87a0e7b..d367917 100644
 --- a/kext/Makefile
 +++ b/kext/Makefile
 @@ -1,4 +1,4 @@
@@ -19,7 +19,7 @@ index 87a0e7b..73a861b 100644
             -nostdinc -isystem $(SDK)/Headers -mkernel -fapple-kext -fno-rtti -fno-exceptions \
             -fno-builtin -fno-common -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -ITGLDmic \
 -           -I$(LILU) -DPRODUCT_NAME=TGLDmic -DMODULE_VERSION=0.6.4 -DLILU_CUSTOM_IOKIT_INIT=1 -DLILU_CUSTOM_KMOD_INIT=1 \
-+           -I$(LILU) -DPRODUCT_NAME=TGLDmic -DMODULE_VERSION=0.6.5 -DLILU_CUSTOM_IOKIT_INIT=1 -DLILU_CUSTOM_KMOD_INIT=1 \
++           -I$(LILU) -DPRODUCT_NAME=TGLDmic -DMODULE_VERSION=0.6.6 -DLILU_CUSTOM_IOKIT_INIT=1 -DLILU_CUSTOM_KMOD_INIT=1 \
             -Wno-deprecated-declarations
  CFLAGS   = $(ARCH) -std=gnu11 -O2 -nostdinc -isystem $(SDK)/Headers -mkernel -fno-builtin -fno-common -DKERNEL
  CCKEXT   = $(shell clang -print-resource-dir)/lib/darwin/libclang_rt.cc_kext.a
@@ -138,7 +138,7 @@ index 8df0b0f..a434650 100644
      return ok;
  }
 diff --git a/kext/TGLDmic/Info.plist b/kext/TGLDmic/Info.plist
-index 17663c8..285fb46 100644
+index 17663c8..6799fe9 100644
 --- a/kext/TGLDmic/Info.plist
 +++ b/kext/TGLDmic/Info.plist
 @@ -5,25 +5,25 @@
@@ -159,10 +159,10 @@ index 17663c8..285fb46 100644
  	<string>KEXT</string>
  	<key>CFBundleShortVersionString</key>
 -	<string>0.6.4</string>
-+	<string>0.6.5</string>
++	<string>0.6.6</string>
  	<key>CFBundleVersion</key>
 -	<string>0.6.4</string>
-+	<string>0.6.5</string>
++	<string>0.6.6</string>
  	<key>IOKitPersonalities</key>
  	<dict>
  		<key>TGLDmicEarly</key>
@@ -183,7 +183,7 @@ index 17663c8..285fb46 100644
  			<string>TGLDmic</string>
  			<key>IOMatchCategory</key>
 diff --git a/kext/TGLDmic/Inject.cpp b/kext/TGLDmic/Inject.cpp
-index 0de01be..8cd055d 100644
+index 0de01be..4c2c825 100644
 --- a/kext/TGLDmic/Inject.cpp
 +++ b/kext/TGLDmic/Inject.cpp
 @@ -20,7 +20,10 @@
@@ -197,18 +197,23 @@ index 0de01be..8cd055d 100644
  #include <string.h>
  
  #define LOG(fmt, ...) logLine(fmt, ##__VA_ARGS__)
-@@ -162,6 +165,28 @@ void TGLDmic::injectorStop(const char *why) {
+@@ -162,44 +165,98 @@ void TGLDmic::injectorStop(const char *why) {
      publish();
  }
  
-+// Some AppleALC layouts name the internal microphone's engine "DevShortNameIn" instead of
-+// "DevShortNameIMic" (seen with alcid=18 on an HP EliteBook 840 G6). The engine's input selector
-+// control still lists exactly one selection, "InternalMic", which is an equally strict identity: an
-+// engine that also offers a headset mic lists more than one selection and is rejected.
-+static bool engineOffersOnlyInternalMic(IOService *engine) {
-+    bool found = false;
++// How sure are we that an input engine is the internal microphone? The engine name is not reliable
++// (AppleALC layouts such as alcid=18 name it "DevShortNameIn", and SimpleHDA translates it to the
++// UI language, e.g. "Built-in Input"), and SimpleHDA also translates the selector text. So:
++//   2 = strong: the input selector lists exactly one selection and it is "InternalMic" (AppleHDA's own
++//       key) or carries the 'imic' port subtype value;
++//   1 = weak: the selector lists exactly one selection whose text is unknown (translated). An engine
++//       that also offers a headset mic lists more than one selection and is never accepted;
++//   0 = no single-selection input selector.
++// info (optional) receives a short description of the selection for the log.
++static int engineInternalMicEvidence(IOService *engine, char *info, size_t infoLen) {
++    int best = 0;
 +    OSIterator *kids = engine->getChildIterator(gIOServicePlane);
-+    if (!kids) return false;
++    if (!kids) return 0;
 +    while (OSObject *o = kids->getNextObject()) {
 +        IORegistryEntry *c = OSDynamicCast(IORegistryEntry, o);
 +        if (!c) continue;
@@ -217,32 +222,99 @@ index 0de01be..8cd055d 100644
 +        OSDictionary *d = OSDynamicCast(OSDictionary, sel->getObject(0));
 +        if (!d) continue;
 +        OSString *key = OSDynamicCast(OSString, d->getObject("IOAudioSelectorControlSelectionDescriptionKey"));
-+        if (key && key->isEqualTo("InternalMic")) { found = true; break; }
++        OSNumber *val = OSDynamicCast(OSNumber, d->getObject("IOAudioSelectorControlSelectionValue"));
++        if (info && infoLen)
++            snprintf(info, infoLen, "selection '%s' value 0x%x", key ? key->getCStringNoCopy() : "?",
++                     val ? val->unsigned32BitValue() : 0);
++        if ((key && key->isEqualTo("InternalMic")) || (val && val->unsigned32BitValue() == 0x696D6963u)) {
++            best = 2;
++            break;
++        }
++        best = 1;
 +    }
 +    kids->release();
-+    return found;
++    return best;
 +}
 +
  bool TGLDmic::findImicTag() {
      OSDictionary *match = IOService::serviceMatching("AppleHDAEngineInput");
      if (!match) return false;
-@@ -174,13 +199,14 @@ bool TGLDmic::findImicTag() {
+     OSIterator *it = IOService::getMatchingServices(match);
+     match->release();
+     if (!it) return false;
+-    bool found = false;
++    IOService *strong = nullptr, *weak = nullptr;
++    uint32_t weakCount = 0, ours = 0;
+     while (OSObject *o = it->getNextObject()) {
+         IOService *svc = OSDynamicCast(IOService, o);
          if (!svc) continue;
          IORegistryEntry *e = svc;
-         bool ours = false;
+-        bool ours = false;
 -        for (int depth = 0; e && depth < 8; depth++) {
+-            if (e == static_cast<IORegistryEntry *>(pci)) { ours = true; break; }
++        bool mine = false;
 +        for (int depth = 0; e && depth < 16; depth++) {
-             if (e == static_cast<IORegistryEntry *>(pci)) { ours = true; break; }
++            if (e == static_cast<IORegistryEntry *>(pci)) { mine = true; break; }
              e = e->getParentEntry(gIOServicePlane);
          }
-         if (!ours) continue;
+-        if (!ours) continue;
++        if (!mine) continue;
++        ours++;
          OSString *desc = OSDynamicCast(OSString, svc->getProperty("IOAudioEngineDescription"));
 -        if (!desc || !desc->isEqualTo("DevShortNameIMic")) continue;
-+        bool imicByName = desc && desc->isEqualTo("DevShortNameIMic");
-+        if (!imicByName && !engineOffersOnlyInternalMic(svc)) continue;
-         OSString *uid = OSDynamicCast(OSString, svc->getProperty("IOAudioEngineGlobalUniqueID"));
+-        OSString *uid = OSDynamicCast(OSString, svc->getProperty("IOAudioEngineGlobalUniqueID"));
++        char info[96] = {};
++        int ev = (desc && desc->isEqualTo("DevShortNameIMic")) ? 2 : engineInternalMicEvidence(svc, info, sizeof(info));
++        if (imicDumps < 3) {
++            OSString *u = OSDynamicCast(OSString, svc->getProperty("IOAudioEngineGlobalUniqueID"));
++            LOG("inject: input engine %s desc '%s' %s -> evidence %d", u ? u->getCStringNoCopy() : "?",
++                desc ? desc->getCStringNoCopy() : "?", info[0] ? info : "no single selection", ev);
++        }
++        if (ev == 2 && !strong) strong = svc;
++        else if (ev == 1) { weakCount++; if (!weak) weak = svc; }
++    }
++    // A strong match wins. Otherwise accept the one engine with a single-selection input selector
++    // (SimpleHDA translated the selector text); with several such engines it is ambiguous, so refuse.
++    IOService *pick = strong ? strong : (weakCount == 1 ? weak : nullptr);
++    bool found = false;
++    if (pick) {
++        OSString *uid = OSDynamicCast(OSString, pick->getProperty("IOAudioEngineGlobalUniqueID"));
          const char *s = uid ? uid->getCStringNoCopy() : nullptr;
          const char *colon = nullptr;
+         for (const char *p = s; p && *p; p++)
+             if (*p == ':') colon = p;
+-        if (!colon) continue;
+         uint32_t tag = 0;
+-        for (const char *p = colon + 1; *p >= '0' && *p <= '9'; p++)
+-            tag = tag * 10 + (uint32_t)(*p - '0');
+-        if (!tag || tag > 15) continue;
+-        if (OSNumber *off = OSDynamicCast(OSNumber, svc->getProperty("IOAudioEngineInputSampleOffset")))
+-            if (off->unsigned32BitValue() > 0) imicSafetyFrames = off->unsigned32BitValue();
+-        imicTag = tag;
+-        if (svc != imicEngine || imicStreamCount == 0) cacheImicStreams(svc);
+-        LOG("inject: internal-mic engine %s -> HDA stream tag %u, safety offset %u frames, %u IOAudioStream(s)",
+-            s, tag, imicSafetyFrames, imicStreamCount);
+-        found = true;
+-        break;
++        if (colon)
++            for (const char *p = colon + 1; *p >= '0' && *p <= '9'; p++)
++                tag = tag * 10 + (uint32_t)(*p - '0');
++        if (tag && tag <= 15) {
++            if (OSNumber *off = OSDynamicCast(OSNumber, pick->getProperty("IOAudioEngineInputSampleOffset")))
++                if (off->unsigned32BitValue() > 0) imicSafetyFrames = off->unsigned32BitValue();
++            imicTag = tag;
++            if (pick != imicEngine || imicStreamCount == 0) cacheImicStreams(pick);
++            LOG("inject: internal-mic engine %s -> HDA stream tag %u, safety offset %u frames, %u IOAudioStream(s)%s",
++                s, tag, imicSafetyFrames, imicStreamCount, strong ? "" : " (inferred: selector text is translated)");
++            found = true;
++        }
++    } else if (ours && imicDumps < 3) {
++        LOG("inject: %u input engine(s) on this controller, none identified as the internal microphone", ours);
+     }
++    if (ours) imicDumps = found ? 3 : imicDumps + 1;   // log what was seen a few times, not forever
+     it->release();
+     return found;
+ }
 diff --git a/kext/TGLDmic/TGLDmic.cpp b/kext/TGLDmic/TGLDmic.cpp
 index b889440..b526137 100644
 --- a/kext/TGLDmic/TGLDmic.cpp
@@ -294,7 +366,7 @@ index b889440..b526137 100644
  }
  
 diff --git a/kext/TGLDmic/TGLDmic.hpp b/kext/TGLDmic/TGLDmic.hpp
-index 2724ba3..f4a7845 100644
+index 2724ba3..07ebec6 100644
 --- a/kext/TGLDmic/TGLDmic.hpp
 +++ b/kext/TGLDmic/TGLDmic.hpp
 @@ -120,6 +120,8 @@ private:
@@ -306,7 +378,15 @@ index 2724ba3..f4a7845 100644
  
      // ---- Phase 3: DMIC capture test (only with -tgldmiccap, implies boot) ----
      bool captureRequested {false};
-@@ -211,6 +213,7 @@ private:
+@@ -173,6 +175,7 @@ private:
+     uint32_t imicSafetyFrames {57};    // IOAudioEngineInputSampleOffset of the internal mic
+     static constexpr uint32_t kInjectRate = 48000, kInjectSrcFrames = kRingBytes / 16;
+     bool findImicTag();
++    uint32_t imicDumps {0};            // how often the input engines seen while looking for the mic were logged
+     bool injectorWatch();
+     bool injectorStart(uint32_t idx);
+     void injectorStop(const char *why);
+@@ -211,6 +214,7 @@ private:
      bool pmJoined {false};
      IOService *pmParent {nullptr};    // the HDA driver (AppleHDAController / HDA-Universal / VoodooHDA), else the PCI device
      uint32_t pmSearchTicks {0};
@@ -315,7 +395,7 @@ index 2724ba3..f4a7845 100644
      void joinPowerParent();
      unsigned long pmState {0};
 diff --git a/kext/TGLDmic/TGLDmicShared.h b/kext/TGLDmic/TGLDmicShared.h
-index 5b0cd09..2753765 100644
+index 5b0cd09..bd107f8 100644
 --- a/kext/TGLDmic/TGLDmicShared.h
 +++ b/kext/TGLDmic/TGLDmicShared.h
 @@ -1,5 +1,5 @@
@@ -323,10 +403,10 @@ index 5b0cd09..2753765 100644
  #pragma once
  
 -#define kTGLDmicVersionString "0.6.4"   // kept in sync with Info.plist by tools/set-version.sh
-+#define kTGLDmicVersionString "0.6.5"   // kept in sync with Info.plist by tools/set-version.sh
++#define kTGLDmicVersionString "0.6.6"   // kept in sync with Info.plist by tools/set-version.sh
  // DSP ring format: S32_LE, 4 interleaved channels, 48 kHz. ch0/ch1 = mic pair A, ch2 == ch3 = mic B.
 diff --git a/kext/TGLDmic/kmod_info.c b/kext/TGLDmic/kmod_info.c
-index 1902916..78a0922 100644
+index 1902916..2e526fb 100644
 --- a/kext/TGLDmic/kmod_info.c
 +++ b/kext/TGLDmic/kmod_info.c
 @@ -8,7 +8,7 @@ extern kern_return_t _stop(kmod_info_t *ki, void *data);
@@ -334,7 +414,7 @@ index 1902916..78a0922 100644
  extern kern_return_t TGLDmic_kern_stop(kmod_info_t *ki, void *data);
  
 -__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(com.labrouss.TGLDmic, "0.6.4", _start, _stop)
-+__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(com.jk.TGLDmicJK, "0.6.5", _start, _stop)
++__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(com.jk.TGLDmicJK, "0.6.6", _start, _stop)
  __private_extern__ kmod_start_func_t *_realmain = TGLDmic_kern_start;
  __private_extern__ kmod_stop_func_t *_antimain = TGLDmic_kern_stop;
  __private_extern__ int _kext_apple_cc = __APPLE_CC__;

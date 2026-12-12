@@ -175,6 +175,7 @@ private:
     uint32_t imicSafetyFrames {57};    // IOAudioEngineInputSampleOffset of the internal mic
     static constexpr uint32_t kInjectRate = 48000, kInjectSrcFrames = kRingBytes / 16;
     bool findImicTag();
+    uint32_t imicDumps {0};            // how often the input engines seen while looking for the mic were logged
     bool injectorWatch();
     bool injectorStart(uint32_t idx);
     void injectorStop(const char *why);
